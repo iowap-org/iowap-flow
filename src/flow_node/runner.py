@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 from typing import Any
 
@@ -32,6 +33,7 @@ from .catalog import (
     list_flows as list_catalog_flows,
 )
 from .discovery import fetch_capabilities, validate_capabilities_live
+from .keepalive import send_note
 from .plan import Plan, PlanError, parse_plan
 from .relay_api import RelayApi
 
@@ -308,6 +310,12 @@ def build_plan_prompt_parts(
 
 class FlowError(RuntimeError):
     """Flow-level error (plan phase, fan-out, join) — leads to exit 1 + stderr reason."""
+
+
+def _log(msg: str) -> None:
+    """Logging goes to stderr (handler pattern, agent_ai.py _log) — the flow
+    runner's stdout stays reserved for the final JSON result only."""
+    print(f"[flow] {msg}", file=sys.stderr, flush=True)
 
 
 def build_plan_prompt(task: str, capabilities_snapshot: str) -> str:
@@ -824,6 +832,17 @@ def run(
     started = time.monotonic()
     keepalive_due = started + KEEPALIVE_INTERVAL_SECONDS
 
+    def _note(message: str, kind: str = "info") -> None:
+        """Fire-and-forget note on the origin task — fail-soft (D5, F-001).
+
+        "never raises" is frozen design.md §2.1 (same contract as
+        NoteKeepalive/send_longrun_note): a relay outage during a note must
+        never kill the flow, so progress/keepalive/info notes go through
+        keepalive.send_note (log + truncated message) instead of a bare
+        api.add_note. Not silent: failures are logged to stderr.
+        """
+        send_note(api, origin_task_id, message, kind=kind, log=_log)
+
     def tick(progress_msg: str) -> None:
         """Budget check (fail_stage when exceeded) + independent keepalive timer."""
         nonlocal keepalive_due
@@ -832,11 +851,14 @@ def run(
             api.fail_stage(origin_task_id, origin_stage_id, "flow budget exceeded")
             raise FlowError("flow budget exceeded")
         if now >= keepalive_due:
-            api.add_note(origin_task_id, progress_msg, kind="longrun")
+            # Fail-soft (F-001/t_e7b42311): ONLY the note component — budget
+            # raise semantics above stay verbatim. The timer advances even on
+            # note failure so a relay outage can't re-fire every tick.
+            _note(progress_msg, kind="longrun")
             keepalive_due = now + KEEPALIVE_INTERVAL_SECONDS
 
     # -- Phase 0: planning via agent.ai (D2 = A: prompt + cap snapshot from the handler) --
-    api.add_note(origin_task_id, "flow started", kind="longrun")
+    _note("flow started", kind="longrun")
     caps = fetch_capabilities(base_url, token_file)
     plan: Plan | None = None
     feedback: str | None = None
@@ -867,7 +889,7 @@ def run(
             ],
         }
         plan = parse_plan(input_resolved_plan)
-        api.add_note(origin_task_id, f"flow started from catalog: {plan.name}", kind="longrun")
+        _note(f"flow started from catalog: {plan.name}", kind="longrun")
     else:
         for attempt in (1, 2):  # D9: 1 retry with the validation error in the prompt
             if plan_prompt_split_enabled():
@@ -916,20 +938,20 @@ def run(
             planning_task_id = resp.get("task_id") or resp.get("stage_id")
             if not planning_task_id:
                 raise FlowError("plan phase failed: planning submit returned no task id")
-            api.add_note(origin_task_id, "planning started", kind="longrun")
+            _note("planning started", kind="longrun")
             status, planning_result = _poll_task(
                 api, planning_task_id, lambda: tick("flow progress: planning")
             )
             if status == "failed":
                 feedback = f"planning child failed: {planning_result}"
-                api.add_note(origin_task_id, f"plan attempt {attempt} invalid: {feedback}", kind="info")
+                _note(f"plan attempt {attempt} invalid: {feedback}", kind="info")
                 continue
             try:
                 plan = parse_plan(extract_plan_json(_as_text(planning_result)))
                 break
             except (PlanError, FlowError) as e:
                 feedback = str(e)
-                api.add_note(origin_task_id, f"plan attempt {attempt} invalid: {feedback}", kind="info")
+                _note(f"plan attempt {attempt} invalid: {feedback}", kind="info")
         if plan is None:
             raise FlowError(f"plan phase failed: {feedback}")
 
@@ -979,11 +1001,7 @@ def run(
             )
             child_ids[tid] = resp["task_id"]
         if ready:
-            api.add_note(
-                origin_task_id,
-                f"fan-out: {total - len(remaining)}/{total} tasks submitted",
-                kind="info",
-            )
+            _note(f"fan-out: {total - len(remaining)}/{total} tasks submitted", kind="info")
 
         failed: tuple[str, str] | None = None
         for ref in list(child_ids):
@@ -1012,7 +1030,7 @@ def run(
         if failed is not None:
             t = plan.by_id[failed[0]]
             msg = f"flow failed at {t.id} ({t.capability}): {failed[1]}"
-            api.add_note(origin_task_id, msg, kind="info")
+            _note(msg, kind="info")  # fail-soft: fail_stage below MUST still run
             api.fail_stage(origin_task_id, origin_stage_id, msg)
             raise FlowError(msg)
 
@@ -1050,7 +1068,7 @@ def run(
             aggregate=aggregate,
             origin_task_id=origin_task_id,
         )
-        api.add_note(origin_task_id, f"flow recorded in history: {history_id}", kind="info")
+        _note(f"flow recorded in history: {history_id}", kind="info")
     except OSError:
         pass
     result_payload: dict[str, Any] = {

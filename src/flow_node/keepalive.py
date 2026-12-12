@@ -16,6 +16,35 @@ from flow_node.relay_api import RelayApi
 NOTE_MAX_LENGTH = 2000  # server NoteRequest.message cap (iowap-server models/task.py)
 
 
+def send_note(
+    api: RelayApi,
+    task_id: str,
+    message: str,
+    *,
+    kind: str = "info",
+    log: Callable[[str], None] | None = None,
+) -> bool:
+    """Send ONE note of any kind on task_id, fail-soft (D5).
+
+    Generalized base of send_longrun_note: progress/keepalive notes are
+    best-effort — a relay outage during a note must never kill the flow
+    ("never raises" is frozen design.md §2.1). Message is truncated to
+    NOTE_MAX_LENGTH. Returns True on success, False on any failure; never
+    raises. Failures reported via log(msg).
+    """
+    if not task_id:
+        if log is not None:
+            log(f"{kind} note skipped: empty task id")
+        return False
+    try:
+        api.add_note(task_id, message[:NOTE_MAX_LENGTH], kind=kind)
+        return True
+    except Exception as exc:  # noqa: BLE001  (D5 fail-soft — "never raises" is frozen design.md §2.1)
+        if log is not None:
+            log(f"{kind} note failed: {exc}")
+        return False
+
+
 def send_longrun_note(
     api: RelayApi,
     task_id: str,
@@ -27,17 +56,7 @@ def send_longrun_note(
     Message is truncated to NOTE_MAX_LENGTH. Returns True on success,
     False on any failure; never raises. Failures reported via log(msg).
     """
-    if not task_id:
-        if log is not None:
-            log("longrun note skipped: empty task id")
-        return False
-    try:
-        api.add_note(task_id, message[:NOTE_MAX_LENGTH], kind="longrun")
-        return True
-    except Exception as exc:  # noqa: BLE001  (D5 fail-soft — "never raises" is frozen design.md §2.1)
-        if log is not None:
-            log(f"longrun note failed: {exc}")
-        return False
+    return send_note(api, task_id, message, kind="longrun", log=log)
 
 
 class NoteKeepalive:

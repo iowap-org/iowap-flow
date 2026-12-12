@@ -8,7 +8,12 @@ import time
 
 import pytest  # noqa: F401  (spec-listed import; no pytest construct needed in these unit tests)
 
-from flow_node.keepalive import NOTE_MAX_LENGTH, NoteKeepalive, send_longrun_note
+from flow_node.keepalive import (
+    NOTE_MAX_LENGTH,
+    NoteKeepalive,
+    send_longrun_note,
+    send_note,
+)
 from flow_node.relay_api import RelayApi  # noqa: F401  (spec-listed import; FakeApi is duck-typed)
 
 
@@ -103,3 +108,40 @@ def test_keepalive_start_idempotent() -> None:
     assert len(api.notes) == 1  # no second initial note
     assert ka._thread is first_thread  # no second thread
     ka.stop()
+
+
+# ---------------------------------------------------------------------------
+# send_note — generalized fail-soft base (t_e7b42311, F-001)
+# ---------------------------------------------------------------------------
+
+def test_send_note_kind_info() -> None:
+    api = FakeApi()
+    logs: list[str] = []
+    assert send_note(api, "task-1", "fan-out: 1/2 tasks submitted", kind="info",
+                     log=logs.append) is True
+    assert api.notes == [("task-1", "fan-out: 1/2 tasks submitted", "info")]
+    assert logs == []  # success is silent
+
+
+def test_send_note_kind_longrun_via_send_note() -> None:
+    api = FakeApi()
+    assert send_note(api, "task-1", "flow progress", kind="longrun") is True
+    assert api.notes == [("task-1", "flow progress", "longrun")]
+
+
+def test_send_note_fail_soft_never_raises() -> None:
+    api = FakeApi()
+    api.fail = True
+    logs: list[str] = []
+    # never raises, returns False, failure is logged (D5, AC2)
+    assert send_note(api, "task-1", "progress", kind="info", log=logs.append) is False
+    assert api.notes == []
+    assert len(logs) == 1
+
+
+def test_send_note_empty_task_id() -> None:
+    api = FakeApi()
+    logs: list[str] = []
+    assert send_note(api, "", "x", log=logs.append) is False
+    assert api.notes == []
+    assert len(logs) == 1  # logged, not silent

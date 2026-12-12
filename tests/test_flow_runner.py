@@ -12,6 +12,7 @@ from flow_node.runner import (
     PLAN_FORWARD_SLOT,
     PLAN_TASK_REF,
     POLL_INTERVAL_SECONDS,
+    FlowError,
     build_plan_prompt,
     extract_plan_json,
     run,
@@ -504,6 +505,95 @@ def test_flow_budget_exceeded_fails_stage(monkeypatch):
                         lambda b, t, timeout=10.0: dict(VALID_CAPS))
     api = RelayApi(BASE, TOKEN)
     with pytest.raises(Exception, match="flow budget exceeded"):
+        run(api, {"task": "t"}, BASE, TOKEN, ORIGIN_TASK, ORIGIN_STAGE, NODE,
+            options={"max_flow_seconds": 10})
+
+    assert completes and "flow budget exceeded" in completes[0].get("error", "")
+
+
+# ---------------------------------------------------------------------------
+# F-001 / t_e7b42311: add_note fail-soft (D5 — "never raises" frozen §2.1)
+# ---------------------------------------------------------------------------
+
+def test_note_relay_outage_fail_soft_flow_survives(monkeypatch, capsys):
+    """A relay outage during add_note must NOT kill the flow (F-001, P1):
+    every note fails with HTTP 500 (interval forced to 0 so tick()'s keepalive
+    note fires every round). Fail-soft: the poll loop continues, the get_task
+    error counter stays untouched (no >5s backoff sleeps), no fail_stage —
+    the flow completes. Failures are logged, not silent."""
+    state = _fake_clock(monkeypatch)
+    monkeypatch.setattr("flow_node.runner.KEEPALIVE_INTERVAL_SECONDS", 0.0)
+    note_kinds = []
+    completes = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = request.url.path
+        if url.endswith("/notes"):
+            note_kinds.append(json.loads(request.content)["kind"])
+            return httpx.Response(500)  # relay outage: EVERY note fails
+        if url == "/relay/v2/discovery/capabilities":
+            return _caps_response(VALID_CAPS)
+        if url == "/relay/v2/scheduler/task-simple" and request.method == "POST":
+            return _submit_response(json.loads(request.content)["name"])
+        if url.startswith("/relay/v2/scheduler/tasks/"):
+            task_id = url.split("/")[5]
+            if task_id == "flow:_plan":
+                return _task_view("flow:_plan", "completed", result={"result": json.dumps(PLAN)})
+            return _task_view(task_id, "completed", result={"done": task_id})
+        if url.endswith("/complete"):
+            completes.append(json.loads(request.content))
+            return _ok()
+        return httpx.Response(404)
+
+    _patch_http(monkeypatch, handler)
+    api = RelayApi(BASE, TOKEN)
+    result = run(api, {"task": "t"}, BASE, TOKEN, ORIGIN_TASK, ORIGIN_STAGE, NODE)
+
+    assert result["status"] == "completed"
+    assert result["result"]["aggregate"] == {
+        "a": {"done": "flow:demo:a"}, "b": {"done": "flow:demo:b"}}
+    assert len(note_kinds) >= 3  # explicit notes AND tick() keepalive notes were attempted
+    assert "longrun" in note_kinds  # tick()'s note component is exercised (F-001 path)
+    # get_task error counter untouched: only plain 5s poll sleeps, no backoff
+    assert state["sleeps"] and all(s <= POLL_INTERVAL_SECONDS for s in state["sleeps"])
+    # kein Stage-Fail: the single complete on the origin stage is the success
+    assert len(completes) == 1
+    assert "error" not in completes[0]
+    assert completes[0]["result"]["status"] == "completed"
+    # not silent: note failures are logged to stderr
+    err = capsys.readouterr().err
+    assert "longrun note failed" in err
+
+
+def test_budget_exceeded_fail_stage_survives_note_outage(monkeypatch):
+    """The fail-soft refactor only touches add_note: with notes failing on top,
+    the budget path keeps its verbatim semantics — fail_stage('flow budget
+    exceeded') runs and run() still raises FlowError."""
+    _fake_clock(monkeypatch)
+    monkeypatch.setattr("flow_node.runner.KEEPALIVE_INTERVAL_SECONDS", 0.0)
+    completes = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = request.url.path
+        if url.endswith("/notes"):
+            return httpx.Response(500)  # relay outage: every note fails
+        if url == "/relay/v2/scheduler/task-simple" and request.method == "POST":
+            return _submit_response(json.loads(request.content)["name"])
+        if url.startswith("/relay/v2/scheduler/tasks/"):
+            task_id = url.split("/")[5]
+            if task_id == "flow:_plan":
+                return _task_view("flow:_plan", "completed", result={"result": json.dumps(PLAN)})
+            return _task_view(task_id, "pending")  # children NEVER done
+        if url.endswith("/complete"):
+            completes.append(json.loads(request.content))
+            return _ok()
+        return _ok()
+
+    _patch_http(monkeypatch, handler)
+    monkeypatch.setattr("flow_node.runner.fetch_capabilities",
+                        lambda b, t, timeout=10.0: dict(VALID_CAPS))
+    api = RelayApi(BASE, TOKEN)
+    with pytest.raises(FlowError, match="flow budget exceeded"):
         run(api, {"task": "t"}, BASE, TOKEN, ORIGIN_TASK, ORIGIN_STAGE, NODE,
             options={"max_flow_seconds": 10})
 
